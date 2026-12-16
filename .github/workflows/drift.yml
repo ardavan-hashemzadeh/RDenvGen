@@ -1,0 +1,43 @@
+name: Detect infrastructure drift
+
+on:
+  schedule:
+    # Daily at 06:00 UTC.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover environments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      environments: ${{ steps.list.outputs.environments }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: List managed environment roots
+        id: list
+        uses: ./.github/actions/list-environments
+
+  plan:
+    name: Plan managed environments against AWS
+    needs: discover
+    if: needs.discover.result == 'success' && needs.discover.outputs.environments != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.discover.outputs.environments) }}
+    uses: ./.github/workflows/reusable-plan.yml
+    with:
+      environment_root: ${{ matrix.root }}
+      report_target: issue
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      issues: write

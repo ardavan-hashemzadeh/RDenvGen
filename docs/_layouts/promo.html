@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% if page.title %}{{ page.title | escape }}{% else %}{{ site.title | escape }}{% endif %}</title>
+    <meta name="description" content="{% if page.description %}{{ page.description | strip_newlines | escape }}{% else %}{{ site.description | strip_newlines | escape }}{% endif %}">
+    <meta property="og:title" content="{% if page.title %}{{ page.title | escape }}{% else %}{{ site.title | escape }}{% endif %}">
+    <meta property="og:description" content="{% if page.description %}{{ page.description | strip_newlines | escape }}{% else %}{{ site.description | strip_newlines | escape }}{% endif %}">
+    <meta property="og:type" content="website">
+    <link rel="icon" href="{{ '/assets/img/favicon.svg' | relative_url }}">
+    <link rel="stylesheet" href="{{ '/assets/css/promo.css' | relative_url }}">
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header class="site-header">
+      <div class="wrap">
+        <div class="brand">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" role="img" aria-label="OpenTofu environment template logo">
+              <path fill="currentColor" d="M12 2 2 7v10l10 5 10-5V7L12 2Zm0 2.3L20 9v6l-8 4-8-4V9l8-4.7ZM8 11.5l1.5-2.5h5L16 11.5l-4 2.3-4-2.3Z"/>
+            </svg>
+          </span>
+          <span class="brand-name wordmark">RDenvGen</span>
+        </div>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#why">Why this</a>
+          <a href="#features">Features</a>
+          <a href="#architecture">Architecture</a>
+          <a href="#get-started">Get started</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <section class="hero">
+        <div class="wrap">
+          <p class="eyebrow">{{ site.data.promo.hero.eyebrow }}</p>
+          <h1>{{ site.data.promo.hero.headline_prefix }} <span class="highlight">{{ site.data.promo.hero.headline_highlight }}</span></h1>
+          <p class="lede">{{ site.data.promo.hero.lede }}</p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="{{ '/docs/' | relative_url }}">Explore the engineering docs</a>
+            <a class="btn btn-ghost" href="#get-started">See how it works ↓</a>
+          </div>
+          <div class="hero-badges" aria-label="Key capabilities">
+            {% for badge in site.data.promo.hero.badges %}
+              <span>✓ {{ badge }}</span>
+            {% endfor %}
+          </div>
+        </div>
+      </section>
+
+      <section id="why" class="section">
+        <div class="wrap">
+          <h2>Not just environments — capability</h2>
+          <p class="section-sub">We don't hand you shipped stacks. We hand your teams the platform to build, run, and retire them on their own — with confidence and without ceremony.</p>
+          <div class="card-grid">
+            <article class="card">
+              <h3>Teams move at their own pace</h3>
+              <p>Prod, staging, QA, UAT, a sandbox for every developer — provision them all through the same platform. Each one is a small data addition, not a new project or a ticket to someone else.</p>
+            </article>
+            <article class="card">
+              <h3>Autonomy with guardrails</h3>
+              <p>Teams create and retire environments themselves. The platform keeps the safety rails up — reviewed plans, gated applies, protected teardown — so autonomy never becomes liability.</p>
+            </article>
+            <article class="card">
+              <h3>Open and standard</h3>
+              <p>OpenTofu and the HCL you already know. GitHub Actions, the CI you already run. No proprietary DSLs, no custom agents, no single-vendor handcuffs.</p>
+            </article>
+            <article class="card">
+              <h3>Confidence at scale</h3>
+              <p>Consistent planning, review, gating, and drift detection across every environment. The more your teams spin up, the more the platform proves itself — predictably, every time.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="features" class="section section-tint">
+        <div class="wrap">
+          <h2>What the platform empowers you to do</h2>
+          <div class="feature-list">
+            <div class="feature">
+              <h3>Define once, provision often</h3>
+              <p>An environment is just a directory with a <code>ci.env.json</code> manifest plus its OpenTofu root. Drop it in, and discovery picks it up — no workflow edits, no bespoke plumbing.</p>
+            </div>
+            <div class="feature">
+              <h3>Run a consistent pipeline for all of them</h3>
+              <p>The same plan → review → apply → verify pipeline runs for every environment. If one works, they all work the same way; the last one to deploy is as de-risked as the first.</p>
+            </div>
+            <div class="feature">
+              <h3>Delegate with safety rails on</h3>
+              <p>Plans are commented on pull requests. Applies are gated on the exact plan that was reviewed. Deletion protection and a deliberate no-auto-destroy policy keep freedom from turning into chaos.</p>
+            </div>
+            <div class="feature">
+              <h3>Watch everything, continuously</h3>
+              <p>Daily drift detection plans every environment and files a ticket the moment reality diverges from the manifest — across the whole fleet, not just one stack.</p>
+            </div>
+            <div class="feature">
+              <h3>Own your platform, keep your options</h3>
+              <p>Open source, standards-based, portable. The platform runs on tooling you own; the environments it produces are code you can inspect, fork, and take anywhere.</p>
+            </div>
+            <div class="feature">
+              <h3>Risk kept away from your identities</h3>
+              <p>Labs are risky by design — so they never see your corporate identities. Each environment gets its own isolated identity domain with auto-generated lab users, break-glass access kept separate, and credentials that die with the environment.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <div class="wrap">
+          <h2>The engineering that makes empowerment possible</h2>
+          <div class="arch-grid">
+            <article class="arch-card">
+              <h3>Discover, don't configure</h3>
+              <p>A composite action enumerates every environment root carrying a manifest. Add to the catalogue without touching CI.</p>
+            </article>
+            <article class="arch-card">
+              <h3>Least-privilege at every step</h3>
+              <p>Separate read-only plan roles and gated apply roles, assumed via OIDC. No long-lived cloud keys in the pipeline.</p>
+            </article>
+            <article class="arch-card">
+              <h3>Protected state</h3>
+              <p>Encrypted, versioned, and locked state per environment, with per-environment serialization so changes never collide.</p>
+            </article>
+            <article class="arch-card">
+              <h3>Review-gated teardown</h3>
+              <p>Deletion is a deliberate, reviewed act — no auto-destroy foot-gun, so many teams can share one platform safely.</p>
+            </article>
+            <article class="arch-card">
+              <h3>Isolated lab identities</h3>
+              <p>Each environment is its own identity domain — no trust, sync, or federation back to corporate. Lab users are auto-generated, break-glass stays separate, and credentials are destroyed with the environment.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="get-started" class="section section-cta">
+        <div class="wrap">
+          <h2>Empower your teams with the platform</h2>
+          <p>It's a small manifest plus the open tooling you already use. Start with the engineering docs to see how the platform plans, gates, applies, and watches over every environment your teams create.</p>
+          <a class="btn btn-light" href="{{ '/docs/' | relative_url }}">Open the engineering docs →</a>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        <p class="footer-brand wordmark">RDenvGen</p>
+        <p>The Research and Development Environment Generator &middot; pronounced <em>'Dev-Gen'</em> &middot; the environment platform on open, standard tooling.</p>
+        <p>Empowering teams to provision, run, and retire environments on OpenTofu and GitHub Actions.</p>
+        <p class="footer-links">
+          <a href="{{ '/docs/' | relative_url }}">Engineering docs</a>
+          <a href="https://github.com/{{ site.repository }}" rel="noopener">Source on GitHub</a>
+        </p>
+      </div>
+    </footer>
+  </body>
+</html>

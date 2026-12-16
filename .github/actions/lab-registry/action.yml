@@ -1,0 +1,345 @@
+name: Lab account registry (seed / allocate / free / expire / reclaim / status)
+description: >-
+  Manages the lab-account checkout registry for an environment. The registry is
+  one S3 object per environment whose JSON describes each lab account and its
+  lease. seed creates the account pool; allocate claims an available account for
+  a checkout (the account's bootstrap-minted credential is NOT re-minted — the
+  broker hands out the existing lab/<env>/checkout/<account> secret); free
+  releases the slot; expire marks leases past their grace period; reclaim frees
+  expired slots and records the AD password rotation as a declared operator-owned
+  boundary (never deleting the bootstrap secret); status prints the registry. All
+  mutations assume the caller serializes per-environment operations (concurrency
+  group) and that the caller has already configured AWS credentials scoped to
+  the registry bucket and the lab-secrets permissions. Allocate additionally
+  claims a slot with an atomic optimistic compare-and-swap (S3 If-Match on the
+  previous object's ETag) so two concurrent checkouts never receive the same
+  lab account, even if the concurrency group is bypassed.
+inputs:
+  environment:
+    description: Environment root whose lab-account registry to manage (e.g. windows-ad).
+    required: true
+  command:
+    description: One of allocate, free, expire, reclaim, status, seed.
+    required: true
+  registry_bucket:
+    description: S3 bucket holding registry objects and audit logs.
+    required: true
+  requester:
+    description: >-
+      Corporate identity to attribute (free-text that the caller derives from
+      GitHub OIDC claims). Paired with a corporate_ref opaque pointer.
+    required: false
+    default: unknown
+  corporate_ref:
+    description: Opaque pointer kept outside the lab for attribution.
+    required: false
+    default: ''
+  lease_minutes:
+    description: Lease length in minutes for allocate (default 480 = 8h).
+    required: false
+    default: '480'
+  grace_minutes:
+    description: Grace period after expiry before a lease is force-expired (default 60).
+    required: false
+    default: '60'
+  pool_size:
+    description: Number of lab accounts to seed (used only by the seed command).
+    required: false
+    default: '0'
+  pool_prefix:
+    description: Lab-account name prefix for seed (default 'labwork-').
+    required: false
+    default: 'labwork-'
+  allocate_retries:
+    description: >-
+      Number of optimistic compare-and-swap retries for allocate when the
+      registry object changed concurrently (S3 412 PreconditionFailed).
+      Allocation claims a slot atomically with an If-Match on the previous
+      object's ETag, so it never hands out the same account twice (default 5).
+    required: false
+    default: '5'
+
+outputs:
+  result_json:
+    description: JSON result of the operation (allocation or status summary).
+    value: ${{ steps.run.outputs.result_json }}
+  allocated:
+    description: true when an account was allocated by this run.
+    value: ${{ steps.run.outputs.allocated }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        cmd="${{ inputs.command }}"
+        case "$cmd" in
+          allocate|free|expire|reclaim|status|seed) ;;
+          *) echo "::error::Invalid command '$cmd'. Expected allocate|free|expire|reclaim|status|seed." >&2; exit 1 ;;
+        esac
+        env="${{ inputs.environment }}"
+        if [[ ! "$env" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          echo "::error::Invalid environment '$env'." >&2
+          exit 1
+        fi
+        bucket="${{ inputs.registry_bucket }}"
+        if [[ "$bucket" == *"<"*">"* || -z "$bucket" ]]; then
+          echo "::error::registry_bucket must be a real bucket name." >&2
+          exit 1
+        fi
+
+    - name: Run registry mutation
+      id: run
+      shell: bash
+      env:
+        CMD: ${{ inputs.command }}
+        ENV: ${{ inputs.environment }}
+        BUCKET: ${{ inputs.registry_bucket }}
+        REQUESTER: ${{ inputs.requester }}
+        CORP_REF: ${{ inputs.corporate_ref }}
+        LEASE_MIN: ${{ inputs.lease_minutes }}
+        GRACE_MIN: ${{ inputs.grace_minutes }}
+        POOL_SIZE: ${{ inputs.pool_size }}
+        POOL_PREFIX: ${{ inputs.pool_prefix }}
+        ALLOCATE_RETRIES: ${{ inputs.allocate_retries }}
+      run: |
+        set -euo pipefail
+        key="lab-registry/${ENV}.json"
+        now="$(date -u +%s)"
+
+        python3 - "$key" "$now" <<'PY' > "$RUNNER_TEMP/registry.result.json"
+        import json, os, subprocess, sys, datetime
+        key, now = sys.argv[1], int(sys.argv[2])
+        cmd = os.environ["CMD"]
+        env = os.environ["ENV"]
+
+        def read_registry():
+            cp = subprocess.run(["aws", "s3api", "get-object", "--bucket", os.environ["BUCKET"], "--key", key,
+                                 os.path.join(os.environ["RUNNER_TEMP"], "reg.json")],
+                                capture_output=True, text=True)
+            if cp.returncode != 0:
+                # NoSuchKey is fine: an empty registry the first time.
+                if "NoSuchKey" in cp.stderr or "404" in cp.stderr:
+                    return {"environment": env, "version": "", "accounts": []}
+                raise SystemExit(f"read registry failed: {cp.stderr}")
+            # ETag of the object we just read; used as the If-Match precondition
+            # for the next conditional write (atomic optimistic CAS). The ETag
+            # arrives quoted (e.g. "abc…"); keep the quotes — RFC 7232 If-Match
+            # requires the quoted entity-tag form and S3 rejects unquoted.
+            try:
+                etag = str(json.loads(cp.stdout).get("ETag", ""))
+            except ValueError:
+                etag = ""
+            with open(os.path.join(os.environ["RUNNER_TEMP"], "reg.json")) as f:
+                reg = json.load(f)
+            reg["version"] = etag
+            return reg
+
+        def write_registry(reg, atomic=False):
+            path = os.path.join(os.environ["RUNNER_TEMP"], "reg.out.json")
+            with open(path, "w") as f:
+                json.dump(reg, f, indent=2)
+            cmd = ["aws", "s3api", "put-object", "--bucket", os.environ["BUCKET"], "--key", key,
+                   "--body", path]
+            # Atomic optimistic CAS is used only by allocate (G4): the claim
+            # succeeds only if the object is unchanged since we read it. The
+            # other mutations (seed/free/expire/reclaim) are idempotent or
+            # serialized by the per-environment concurrency group, so they use
+            # plain puts exactly as before.
+            if atomic and reg.get("version"):
+                cmd += ["--if-match", reg["version"]]
+            cp = subprocess.run(cmd, capture_output=True, text=True)
+            if cp.returncode != 0:
+                if atomic and ("412" in cp.stderr or "PreconditionFailed" in cp.stderr):
+                    raise ConditionalWriteError()
+                raise SystemExit(f"write registry failed: {cp.stderr}")
+
+        class ConditionalWriteError(Exception):
+            pass
+
+        reg = read_registry()
+        result = {}
+
+        if cmd == "seed":
+            size = int(os.environ.get("POOL_SIZE", "0"))
+            prefix = os.environ.get("POOL_PREFIX", "labwork-")
+            if size <= 0:
+                print(json.dumps({"seeded": 0, "reason": "pool_size must be > 0"}))
+                sys.exit(0)
+            existing = {a["name"] for a in reg["accounts"]}
+            added = 0
+            # start numbering beyond any existing labwork-NN so names stay unique
+            max_n = 0
+            for a in reg["accounts"]:
+                try:
+                    max_n = max(max_n, int(a["name"].rsplit("-", 1)[1]))
+                except (IndexError, ValueError):
+                    pass
+            n = max_n + 1
+            while added < size:
+                name = f"{prefix}{n:03d}"
+                if name not in existing:
+                    reg["accounts"].append({
+                        "name": name,
+                        "lease_id": f"lid-{name}",
+                        "status": "available",
+                    })
+                    existing.add(name)
+                    added += 1
+                n += 1
+            write_registry(reg)
+            print(json.dumps({"seeded": added, "pool_size": len(reg["accounts"])}))
+            sys.exit(0)
+
+        if cmd == "allocate":
+            lease_min = int(os.environ["LEASE_MIN"])
+            requester = os.environ["REQUESTER"]
+            max_attempts = int(os.environ.get("ALLOCATE_RETRIES", "5"))
+            attempt = 0
+            while True:
+                attempt += 1
+                reg = read_registry()
+                # Single-lease-per-user rule (declared): a requester may hold at
+                # most one active lease per environment. Prevents accidental
+                # double-checkouts that would tie up pool slots.
+                active = [a for a in reg["accounts"]
+                          if a.get("status") == "checked_out" and a.get("requester") == requester]
+                if active:
+                    result = {"allocated": False, "reason": "lease_already_held",
+                              "account": active[0]["name"], "available": 0}
+                    print(json.dumps(result))
+                    sys.exit(0)
+                account = None
+                for a in reg["accounts"]:
+                    if a.get("status") == "available":
+                        account = a
+                        break
+                if account is None:
+                    result = {"allocated": False, "reason": "pool_exhausted", "available": 0}
+                    print(json.dumps(result))
+                    sys.exit(0)
+                account["status"] = "checked_out"
+                account["requester"] = requester
+                account["corporate_ref"] = os.environ["CORP_REF"]
+                account["lease_start"] = now
+                account["lease_end"] = now + lease_min * 60
+                account["credential_key"] = f"lab/{env}/checkout/{account['name']}"
+                # atomic=True is the entire point of this branch: without the
+                # If-Match precondition, allocate is a plain read-modify-write
+                # that can hand the same account to a concurrent checkout. Do
+                # not drop it (guarded path; the CAS test simulates 412s).
+                try:
+                    write_registry(reg, atomic=True)
+                except ConditionalWriteError:
+                    # Another writer won: the registry changed between our read
+                    # and write. Re-read and retry so two checkouts can never
+                    # claim the same account (ETag If-Match precondition).
+                    if attempt >= max_attempts:
+                        result = {"allocated": False, "reason": "contention_exhausted",
+                                  "available": 0}
+                        print(json.dumps(result))
+                        sys.exit(0)
+                    continue
+                result = {
+                    "allocated": True,
+                    "account": account["name"],
+                    "lease_id": account["lease_id"],
+                    "lease_end": account["lease_end"],
+                    "credential_key": account["credential_key"],
+                    "lease_minutes": lease_min,
+                }
+                print(json.dumps(result))
+                sys.exit(0)
+
+        if cmd == "free":
+            requester = os.environ["REQUESTER"]
+            freed = [a for a in reg["accounts"] if a.get("status") == "checked_out"
+                     and a.get("requester") == requester]
+            if not freed:
+                result = {"freed": 0, "reason": "no_active_lease_for_requester"}
+                print(json.dumps(result))
+                sys.exit(0)
+            for a in freed:
+                a["status"] = "available"
+                # Clear stale lease tags from the shared pool credential.
+                cp = subprocess.run(["aws", "secretsmanager", "untag-resource",
+                                     "--secret-id", a["credential_key"],
+                                     "--tag-keys", "rd-lease-status", "rd-lease-requester", "rd-lease-end"],
+                                    capture_output=True, text=True)
+                if cp.returncode != 0:
+                    # Surface untag failure so the slot is never freed while
+                    # lease metadata lingers unattributed (M2): fail the free
+                    # so the workflow shows red and the operator can intervene.
+                    raise SystemExit(f"untag-resource failed for {a['credential_key']}: {cp.stderr}")
+                for k in ("requester", "corporate_ref", "lease_start", "lease_end",
+                          "credential_key", "rotation_gap"):
+                    a.pop(k, None)
+            write_registry(reg)
+            print(json.dumps({"freed": len(freed), "accounts": [a["name"] for a in freed]}))
+            sys.exit(0)
+
+        if cmd == "expire":
+            grace = int(os.environ["GRACE_MIN"]) * 60
+            expired = [a for a in reg["accounts"]
+                       if a.get("status") == "checked_out"
+                       and int(a.get("lease_end", 0)) + grace < now]
+            for a in expired:
+                a["status"] = "expired_prev"  # reclaim frees the slot and flags AD rotation as pending
+                a["expired_at"] = now
+            if expired:
+                write_registry(reg)
+            print(json.dumps({"expired": [a["name"] for a in expired]}))
+            sys.exit(0)
+
+        if cmd == "reclaim":
+            # Declared boundary (intentional gap): the broker never rotates lab
+            # credentials. The bootstrap is the single source of truth for pool
+            # passwords, and it mints them at lab/<env>/checkout/<account>.
+            # Deleting that secret here would destroy the only AD-valid
+            # password for the account. Instead, reclaim frees the pool slot and
+            # records the rotation responsibility as a pending AD-side action
+            # for the environment operator / rotation lambda. Environment
+            # teardown is the ultimate rotation (disable + recreate accounts).
+            reclaimed = []
+            for a in list(reg["accounts"]):
+                if a.get("status") != "expired_prev":
+                    continue
+                name = a["name"]
+                secret = f"lab/{env}/checkout/{name}"
+                # Clear stale lease tags from the shared pool credential so a
+                # freed slot carries no leftover attribution metadata. This is
+                # NOT best-effort: a failed untag is surfaced (M2) so a free
+                # slot never silently keeps lease metadata on the secret.
+                cp = subprocess.run(["aws", "secretsmanager", "untag-resource",
+                                     "--secret-id", secret,
+                                     "--tag-keys", "rd-lease-status", "rd-lease-requester", "rd-lease-end"],
+                                    capture_output=True, text=True)
+                if cp.returncode != 0:
+                    raise SystemExit(f"untag-resource failed for {secret}: {cp.stderr}")
+                a["status"] = "available"
+                a["rotation_gap"] = "pending"  # AD password rotation is operator-owned (declared boundary)
+                for k in ("requester", "corporate_ref", "lease_start", "lease_end",
+                          "credential_key", "expired_at"):
+                    a.pop(k, None)
+                reclaimed.append(name)
+            if reclaimed:
+                write_registry(reg)
+            print(json.dumps({"reclaimed": reclaimed,
+                              "rotation_gap": "ad_rotation_operator_owned",
+                              "note": "bootstrap-minted secret preserved; AD rotation is a declared operator/lambda boundary"}))
+            sys.exit(0)
+
+        # status
+        counts = {}
+        for a in reg["accounts"]:
+            counts[a.get("status", "unknown")] = counts.get(a.get("status", "unknown"), 0) + 1
+        result = {"environment": env, "counts": counts}
+        print(json.dumps(result))
+        sys.exit(0)
+        PY
+        registry_out="$(cat "$RUNNER_TEMP/registry.result.json")"
+        echo "result_json=$registry_out" >> "$GITHUB_OUTPUT"
+        allocated="$(python3 -c "import json,sys; print(str(json.load(open(sys.argv[1])).get('allocated', False)).lower())" "$RUNNER_TEMP/registry.result.json")"
+        echo "allocated=$allocated" >> "$GITHUB_OUTPUT"

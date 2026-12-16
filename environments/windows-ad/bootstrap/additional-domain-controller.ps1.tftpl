@@ -1,0 +1,55 @@
+<powershell>
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$bootstrapLog = "C:\ProgramData\OpenTofu\additional-domain-controller.log"
+New-Item -ItemType Directory -Path (Split-Path $bootstrapLog) -Force | Out-Null
+Start-Transcript -Path $bootstrapLog -Append
+
+Import-Module AWSPowerShell -ErrorAction Stop
+$region = "${aws_region}"
+$domainName = "${domain_dns_name}"
+$netbiosName = "${domain_netbios_name}"
+$primaryIp = "${primary_dc_ip}"
+$secondaryIp = "${secondary_dc_ip}"
+$adminSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${domain_admin_secret_arn_b64}"))
+$dsrmSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${dsrm_password_secret_arn_b64}"))
+$adminPassword = (Get-SECSecretValue -SecretId $adminSecretArn -Region $region).SecretString
+$dsrmPassword = (Get-SECSecretValue -SecretId $dsrmSecretArn -Region $region).SecretString
+if ([string]::IsNullOrWhiteSpace($adminPassword) -or [string]::IsNullOrWhiteSpace($dsrmPassword)) {
+    throw "Required bootstrap secrets are empty."
+}
+
+$interfaceIndex = (Get-NetAdapter | Where-Object Status -eq "Up" | Select-Object -First 1).ifIndex
+Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses @($primaryIp, $secondaryIp)
+$deadline = (Get-Date).AddHours(2)
+$directoryReady = $false
+while ((Get-Date) -lt $deadline) {
+    try {
+        Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$domainName" -Type SRV -Server $primaryIp -ErrorAction Stop | Out-Null
+        $directoryReady = $true
+        break
+    } catch {
+        Start-Sleep -Seconds 30
+    }
+}
+if (-not $directoryReady) {
+    throw "The primary domain controller did not become ready before the bootstrap timeout."
+}
+
+$credential = New-Object System.Management.Automation.PSCredential(
+    "$netbiosName\Administrator",
+    (ConvertTo-SecureString $adminPassword -AsPlainText -Force)
+)
+$dsrmSecure = ConvertTo-SecureString $dsrmPassword -AsPlainText -Force
+Install-WindowsFeature AD-Domain-Services -IncludeManagementTools
+Install-ADDSDomainController -DomainName $domainName -Server $primaryIp -Credential $credential -InstallDNS -SafeModeAdministratorPassword $dsrmSecure -NoRebootOnCompletion -Force
+
+Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses @($secondaryIp, $primaryIp)
+Set-DnsServerForwarder -IPAddress "169.254.169.253"
+$adminPassword = $null
+$dsrmPassword = $null
+$credential = $null
+$dsrmSecure = $null
+Stop-Transcript
+Restart-Computer -Force
+</powershell>

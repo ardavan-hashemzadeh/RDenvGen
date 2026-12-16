@@ -1,0 +1,196 @@
+name: Run OpenTofu for an environment (plan or apply)
+description: >-
+  Reads an environment's ci.env.json manifest, configures AWS credentials via
+  OIDC, initializes the S3 backend, and runs plan (and optionally apply).
+inputs:
+  environment_root:
+    description: Root directory of the environment (e.g. windows-ad).
+    required: true
+  apply:
+    description: When 'true', plan then apply; otherwise plan only.
+    required: true
+  plan_file:
+    description: >-
+      Absolute path to an existing plan file to apply (requires apply=true).
+      When set, the plan step is skipped and this exact plan is shown and
+      applied, so an approved plan can be applied without re-planning.
+    required: false
+    default: ''
+  plan_flags:
+    description: >-
+      Extra flags appended to the tofu plan command (apply=false path). Used
+      by the decommission workflow to plan teardown ('-destroy') so the
+      artifact a reviewer approves is the actual destroy plan.
+    required: false
+    default: ''
+
+outputs:
+  plan_file:
+    description: Absolute path to the saved plan file (empty when apply-only).
+    value: ${{ steps.plan.outputs.plan_file }}
+  plan_text_file:
+    description: Absolute path to the human-readable plan output (empty when apply-only).
+    value: ${{ steps.plan.outputs.plan_text_file }}
+  changed:
+    description: true when the plan contains resource changes.
+    value: ${{ steps.plan.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate environment_root
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="${{ inputs.environment_root }}"
+        if [[ ! "$root" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          echo "::error::Invalid environment_root '$root'. Expected a directory name ([A-Za-z0-9_-]+)." >&2
+          exit 1
+        fi
+        # plan_flags is interpolated into the tofu plan command line, so it
+        # must be a known token(s), never caller-derived free text. Allowed
+        # tokens: '-destroy' (decommission) and '-refresh-only'.
+        flags="${{ inputs.plan_flags }}"
+        if [[ -n "$flags" ]]; then
+          for f in $flags; do
+            case "$f" in
+              -destroy|-refresh-only) ;;
+              *) echo "::error::Unsupported plan_flags token '$f'. Allowed: -destroy, -refresh-only." >&2; exit 1 ;;
+            esac
+          done
+        fi
+
+    - name: Read environment manifest
+      id: cfg
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="environments/${{ inputs.environment_root }}"
+        cfg="$dir/ci.env.json"
+        test -f "$cfg" || { echo "::error::Missing $cfg" >&2; exit 1; }
+        repo="$GITHUB_REPOSITORY"
+        jq -r --arg repo "$repo" '
+          "bucket=" + (.backend.bucket // "") + "\n" +
+          "region=" + (.backend.region // "") + "\n" +
+          "key=" + ((.backend.key // "") | gsub("\\$\\{repository\\}"; $repo)) + "\n" +
+          "plan_role=" + (.roles.plan // "") + "\n" +
+          "apply_role=" + (.roles.apply // "") + "\n" +
+          "backend_encrypt=" + ((.backend.encrypt // true) | tostring) + "\n" +
+          "backend_use_lockfile=" + ((.backend.use_lockfile // true) | tostring)
+        ' "$cfg" > "$RUNNER_TEMP/tofu-env.cfg"
+        jq -c '.variables' "$cfg" > "$RUNNER_TEMP/tofu-env.tfvars.json"
+        echo "cfg_file=$RUNNER_TEMP/tofu-env.cfg" >> "$GITHUB_OUTPUT"
+        echo "tfvars_file=$RUNNER_TEMP/tofu-env.tfvars.json" >> "$GITHUB_OUTPUT"
+
+    - name: Resolve backend and role
+      id: backend
+      shell: bash
+      run: |
+        set -euo pipefail
+        . "${{ steps.cfg.outputs.cfg_file }}"
+        apply="${{ inputs.apply }}"
+        # Backend fallbacks: when the manifest omits `region`/`bucket`, the
+        # AWS_REGION / TOFU_STATE_BUCKET process-environment variables are
+        # used. GitHub does not export repository `vars.*` into process env, so
+        # callers MUST map `vars.AWS_REGION` / `vars.TOFU_STATE_BUCKET` into
+        # the step env (the reusable-plan / reusable-apply / decommission
+        # workflows all do). These are the documented fallback conveniences
+        # (docs/getting-started.md §4); prefer filling ci.env.json.
+        reg="${region:-${AWS_REGION:-}}"
+        bucket="${bucket:-${TOFU_STATE_BUCKET:-}}"
+        if [[ "$apply" == "true" ]]; then
+          role="${apply_role:-${AWS_APPLY_ROLE_ARN:-}}"
+          role_kind="apply"
+        else
+          role="${plan_role:-${AWS_PLAN_ROLE_ARN:-}}"
+          role_kind="plan"
+        fi
+        [[ -n "$reg" ]] || { echo "::error::Missing region for ${{ inputs.environment_root }}." >&2; exit 1; }
+        [[ -n "$bucket" ]] || { echo "::error::Missing state bucket for ${{ inputs.environment_root }}." >&2; exit 1; }
+        [[ -n "$key" ]] || { echo "::error::Missing backend key for ${{ inputs.environment_root }}." >&2; exit 1; }
+        [[ -n "$role" ]] || { echo "::error::Missing $role_kind role for ${{ inputs.environment_root }}." >&2; exit 1; }
+        # Refuse unprovisioned template manifests, e.g. "<STATE_BUCKET>".
+        for v in "$reg" "$bucket" "$key" "$role"; do
+          if [[ "$v" == *"<"*">"* ]]; then
+            echo "::error::ci.env.json for ${{ inputs.environment_root }} contains placeholder '$v'. Fill in real values before running." >&2
+            exit 1
+          fi
+        done
+        # Backend booleans default to enabled and are taken from the manifest.
+        [[ "$backend_encrypt" != "false" ]] && backend_encrypt="true"
+        [[ "$backend_use_lockfile" != "false" ]] && backend_use_lockfile="true"
+        {
+          echo "region=$reg"
+          echo "bucket=$bucket"
+          echo "key=$key"
+          echo "role=$role"
+          echo "encrypt=$backend_encrypt"
+          echo "use_lockfile=$backend_use_lockfile"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install OpenTofu
+      uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      with:
+        tofu_version: 1.10.0
+        tofu_wrapper: false
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+      with:
+        role-to-assume: ${{ steps.backend.outputs.role }}
+        aws-region: ${{ steps.backend.outputs.region }}
+
+    - name: Initialize OpenTofu
+      shell: bash
+      run: |
+        tofu -chdir="environments/${{ inputs.environment_root }}" init -input=false \
+          -backend-config="bucket=${{ steps.backend.outputs.bucket }}" \
+          -backend-config="key=${{ steps.backend.outputs.key }}" \
+          -backend-config="region=${{ steps.backend.outputs.region }}" \
+          -backend-config="encrypt=${{ steps.backend.outputs.encrypt }}" \
+          -backend-config="use_lockfile=${{ steps.backend.outputs.use_lockfile }}"
+
+    - name: Plan
+      id: plan
+      if: ${{ inputs.apply != 'true' || inputs.plan_file == '' }}
+      shell: bash
+      run: |
+        rc=0
+        tofu -chdir="environments/${{ inputs.environment_root }}" plan -input=false \
+          -lock-timeout=5m -detailed-exitcode -out=tfplan ${{ inputs.plan_flags }} \
+          -var-file="${{ steps.cfg.outputs.tfvars_file }}" || rc=$?
+        if [[ $rc -eq 1 ]]; then
+          echo "::error::OpenTofu plan failed for ${{ inputs.environment_root }}." >&2
+          exit 1
+        fi
+        tofu -chdir="environments/${{ inputs.environment_root }}" show -no-color tfplan \
+          > "$RUNNER_TEMP/tofu-plan.txt"
+        changed="false"
+        [[ $rc -eq 2 ]] && changed="true"
+        {
+          echo "plan_file=$GITHUB_WORKSPACE/environments/${{ inputs.environment_root }}/tfplan"
+          echo "plan_text_file=$RUNNER_TEMP/tofu-plan.txt"
+          echo "changed=$changed"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Show plan to be applied
+      if: ${{ inputs.apply == 'true' && inputs.plan_file != '' }}
+      shell: bash
+      run: |
+        tofu -chdir="environments/${{ inputs.environment_root }}" show -no-color "${{ inputs.plan_file }}"
+
+    - name: Apply
+      if: ${{ inputs.apply == 'true' }}
+      shell: bash
+      run: |
+        plan_file="${{ inputs.plan_file }}"
+        if [[ -n "$plan_file" ]]; then
+          [[ -f "$plan_file" ]] || { echo "::error::Plan file '$plan_file' not found." >&2; exit 1; }
+          tofu -chdir="environments/${{ inputs.environment_root }}" apply \
+            -input=false -lock-timeout=5m -auto-approve "$plan_file"
+        else
+          tofu -chdir="environments/${{ inputs.environment_root }}" plan -input=false \
+            -lock-timeout=5m -var-file="${{ steps.cfg.outputs.tfvars_file }}" -out=tfplan
+          tofu -chdir="environments/${{ inputs.environment_root }}" apply \
+            -input=false -lock-timeout=5m -auto-approve tfplan
+        fi

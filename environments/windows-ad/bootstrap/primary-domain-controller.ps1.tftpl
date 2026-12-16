@@ -1,0 +1,113 @@
+<powershell>
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$bootstrapLog = "C:\ProgramData\OpenTofu\primary-domain-controller.log"
+New-Item -ItemType Directory -Path (Split-Path $bootstrapLog) -Force | Out-Null
+Start-Transcript -Path $bootstrapLog -Append
+
+Import-Module AWSPowerShell -ErrorAction Stop
+$region = "${aws_region}"
+$domainName = "${domain_dns_name}"
+$netbiosName = "${domain_netbios_name}"
+$domainDn = "${domain_dn}"
+$primaryIp = "${primary_dc_ip}"
+$secondaryIp = "${secondary_dc_ip}"
+$adminSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${domain_admin_secret_arn_b64}"))
+$dsrmSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${dsrm_password_secret_arn_b64}"))
+$joinSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${domain_join_secret_arn_b64}"))
+# Secrets are fetched defensively: capture the value, verify it, and null it
+# as soon as it has served its purpose. Start-Transcript is active from the
+# top of the script, so never Write-Output or interpolate a secret; these
+# lines only ever reference the variables, never print them.
+$adminPassword = (Get-SECSecretValue -SecretId $adminSecretArn -Region $region -ErrorAction Stop).SecretString
+$dsrmPassword = (Get-SECSecretValue -SecretId $dsrmSecretArn -Region $region -ErrorAction Stop).SecretString
+$joinPassword = (Get-SECSecretValue -SecretId $joinSecretArn -Region $region -ErrorAction Stop).SecretString
+if ([string]::IsNullOrWhiteSpace($adminPassword) -or [string]::IsNullOrWhiteSpace($dsrmPassword) -or [string]::IsNullOrWhiteSpace($joinPassword)) {
+    throw "Required bootstrap secrets are empty."
+}
+$breakglassSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${lab_breakglass_secret_arn_b64}"))
+if (-not [string]::IsNullOrWhiteSpace($breakglassSecretArn)) {
+    $breakglassPassword = (Get-SECSecretValue -SecretId $breakglassSecretArn -Region $region).SecretString
+}
+
+$adminSecure = ConvertTo-SecureString $adminPassword -AsPlainText -Force
+$dsrmSecure = ConvertTo-SecureString $dsrmPassword -AsPlainText -Force
+$joinSecure = ConvertTo-SecureString $joinPassword -AsPlainText -Force
+Set-LocalUser -Name "Administrator" -Password $adminSecure
+Install-WindowsFeature AD-Domain-Services -IncludeManagementTools
+Install-ADDSForest -DomainName $domainName -DomainNetbiosName $netbiosName -InstallDNS -SafeModeAdministratorPassword $dsrmSecure -NoRebootOnCompletion -Force
+
+$interfaceIndex = (Get-NetAdapter | Where-Object Status -eq "Up" | Select-Object -First 1).ifIndex
+Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses @($primaryIp)
+Set-DnsServerForwarder -IPAddress "169.254.169.253"
+Import-Module ActiveDirectory
+New-ADOrganizationalUnit -Name "${member_ou_name}" -Path $domainDn -ProtectedFromAccidentalDeletion $true
+New-ADUser -Name "svc-domain-join" -SamAccountName "svc-domain-join" -UserPrincipalName "svc-domain-join@$domainName" -AccountPassword $joinSecure -Enabled $true
+$ouPath = "OU=${member_ou_name},$domainDn"
+& "$env:SystemRoot\System32\dsacls.exe" $ouPath /G "$netbiosName\svc-domain-join:CC;computer"
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to delegate member-computer creation to the join account."
+}
+
+# --- Lab identity pool ----------------------------------------------------
+# Randomized, lab-local accounts in their own OU. No corporate identity is
+# used inside this environment; these accounts exist only here and the
+# checkout broker allocates them by name. Each account's random password is
+# written to Secrets Manager under lab_pool_secret_prefix/<account> (i.e.
+# lab/<environment-dir>/checkout/<account>), matching the broker's keys.
+$labUsersOu = "OU=${lab_users_ou_name},$domainDn"
+New-ADOrganizationalUnit -Name "${lab_users_ou_name}" -Path $domainDn -ProtectedFromAccidentalDeletion $true
+$labPoolSize = ${lab_pool_size}
+if ($labPoolSize -lt 0) { $labPoolSize = 0 }
+$labPoolSecretPrefix = "${lab_pool_secret_prefix}"
+if ([string]::IsNullOrWhiteSpace($labPoolSecretPrefix)) {
+    throw "lab_pool_secret_prefix must be set (e.g. lab/windows-ad/checkout)."
+}
+for ($i = 1; $i -le $labPoolSize; $i++) {
+    $account = "labwork-{0:D3}" -f $i
+    $password = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
+    $secure = ConvertTo-SecureString $password -AsPlainText -Force
+    if (Get-ADUser -Filter "SamAccountName -eq '$account'" -ErrorAction SilentlyContinue) {
+        Set-ADAccountPassword -Identity $account -NewPassword $secure -Reset
+    } else {
+        New-ADUser -Name $account -SamAccountName $account -UserPrincipalName "$account@$domainName" `
+            -Path $labUsersOu -AccountPassword $secure -Enabled $true
+    }
+    $secretName = "$labPoolSecretPrefix/$account"
+    try {
+        Write-SECSecretValue -SecretId $secretName -SecretString $password -Region $region -ErrorAction Stop | Out-Null
+    } catch {
+        New-SECSecret -Name $secretName -SecretString $password -Region $region -ErrorAction Stop | Out-Null
+    }
+    $password = $null
+    $secure = $null
+}
+
+# Break-glass account: separate, tightly-scoped, and never checked out by the
+# broker. Holds no membership in the pool; operators use it only for reviewed
+# escalation out-of-band from the brokerage.
+if (-not [string]::IsNullOrWhiteSpace($breakglassSecretArn)) {
+    $bg = "rd-breakglass"
+    $bgSecure = ConvertTo-SecureString $breakglassPassword -AsPlainText -Force
+    if (Get-ADUser -Filter "SamAccountName -eq '$bg'" -ErrorAction SilentlyContinue) {
+        Set-ADAccountPassword -Identity $bg -NewPassword $bgSecure -Reset
+    } else {
+        New-ADUser -Name $bg -SamAccountName $bg -UserPrincipalName "$bg@$domainName" `
+            -Path $labUsersOu -AccountPassword $bgSecure -Enabled $true
+    }
+    New-ADGroup -Name "${lab_breakglass_group_name}" -Path $domainDn -GroupScope Global
+    Add-ADGroupMember -Identity "${lab_breakglass_group_name}" -Members $bg
+    $breakglassPassword = $null
+    $bgSecure = $null
+}
+$breakglassSecretArn = $null
+
+$adminPassword = $null
+$dsrmPassword = $null
+$joinPassword = $null
+$adminSecure = $null
+$dsrmSecure = $null
+$joinSecure = $null
+Stop-Transcript
+Restart-Computer -Force
+</powershell>

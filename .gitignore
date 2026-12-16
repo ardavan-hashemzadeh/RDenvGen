@@ -1,0 +1,25 @@
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Per-environment manifest carries backend/role/secret-ARN config; the
+# committed template ships the .example only, and CI treats a missing
+# manifest as "no managed environment" (documented template state).
+environments/*/ci.env.json
+
+# Review reports are local deliverables, not source.
+reports/
+
+# Jekyll build output and local gem bundle (docs site)
+docs/_site/
+docs/vendor/
+docs/.bundle/
+docs/.jekyll-cache/
+docs/.sass-cache/
+# docs/Gemfile.lock is intentionally committed for a reproducible Pages pin.
+
+# Scratch area (kept for ad-hoc work; never committed)
+_tmp/

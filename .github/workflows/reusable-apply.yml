@@ -1,0 +1,101 @@
+name: Plan and apply an environment (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment_root:
+        type: string
+        required: true
+      github_environment:
+        type: string
+        required: false
+        default: production
+        description: Name of the GitHub environment gating the apply. The apply
+          role's OIDC trust must include repo:owner/repo:environment:<this name>.
+
+concurrency:
+  group: tofu-${{ inputs.environment_root }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.environment_root }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run OpenTofu plan
+        uses: ./.github/actions/terraform-run
+        id: tofu
+        env:
+          # Repository-variable fallbacks for the backend (github supplies
+          # vars.* only where mapped into step env; see terraform-run).
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TOFU_STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        with:
+          environment_root: ${{ inputs.environment_root }}
+          apply: false
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tofu-plan-${{ inputs.environment_root }}
+          path: ${{ steps.tofu.outputs.plan_file }}
+          if-no-files-found: error
+          retention-days: 7
+
+  apply:
+    name: Apply ${{ inputs.environment_root }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tofu-plan-${{ inputs.environment_root }}
+          path: .tofu-plans
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: 1.10.0
+          tofu_wrapper: false
+
+      - name: Show plan for review
+        # `tofu show` on a plan file needs provider plugin schemas, which only
+        # exist after init. `init -backend=false` installs providers from the
+        # committed lock file without touching state (the plan file itself
+        # carries its own backend-config snapshot; show doesn't need live
+        # state). Then display the plan for reviewers.
+        shell: bash
+        env:
+          ROOT: ${{ inputs.environment_root }}
+        run: |
+          set -euo pipefail
+          tofu -chdir="environments/$ROOT" init -backend=false -input=false
+          tofu -chdir="environments/$ROOT" show -no-color "${{ github.workspace }}/.tofu-plans/tfplan"
+
+      - name: Run OpenTofu apply
+        uses: ./.github/actions/terraform-run
+        env:
+          # Repository-variable fallbacks for the backend (github supplies
+          # vars.* only where mapped into step env; see terraform-run).
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TOFU_STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        with:
+          environment_root: ${{ inputs.environment_root }}
+          apply: true
+          plan_file: ${{ github.workspace }}/.tofu-plans/tfplan

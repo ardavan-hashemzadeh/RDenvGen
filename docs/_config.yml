@@ -1,0 +1,25 @@
+# GitHub Pages configuration for the marketing + documentation site.
+# The Jekyll source is this folder (docs/), built by .github/workflows/pages.yml.
+remote_theme: just-the-docs@v0.10.0
+
+title: RDenvGen
+description: >-
+  RDenvGen — the Research and Development Environment Generator (pronounced
+  'Dev-Gen') — environment platform empowering teams to provision, run, and
+  retire environments on OpenTofu and GitHub Actions.
+
+# Collect link rel=canonical and site base URL (empty = Pages project site root;
+# the github-pages gem injects the project baseurl during CI builds).
+url: ""
+baseurl: ""
+
+# The published Pages site serves two audiences from one repo:
+#   * index.md (this folder)          -> marketing landing page at the site root.
+#   * architecture/getting-started/security/overview.md -> serious engineering
+#     documentation, each given an explicit /docs/<name>/ permalink in its front
+#     matter so the docs read as their own sub-site, separate from marketing.
+
+# GitHub repository these docs link back to (M4). Set to "owner/repo" once the
+# template is instantiated so every docs link resolves instead of pointing at
+# the OWNER/REPO placeholder.
+repository: OWNER/REPO

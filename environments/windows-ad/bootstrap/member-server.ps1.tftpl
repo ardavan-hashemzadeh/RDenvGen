@@ -1,0 +1,57 @@
+<powershell>
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+$bootstrapLog = "C:\ProgramData\OpenTofu\member-server.log"
+New-Item -ItemType Directory -Path (Split-Path $bootstrapLog) -Force | Out-Null
+Start-Transcript -Path $bootstrapLog -Append
+
+Import-Module AWSPowerShell -ErrorAction Stop
+$region = "${aws_region}"
+$domainName = "${domain_dns_name}"
+$netbiosName = "${domain_netbios_name}"
+$domainDn = "${domain_dn}"
+$primaryIp = "${primary_dc_ip}"
+$secondaryIp = "${secondary_dc_ip}"
+$joinSecretArn = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${domain_join_secret_arn_b64}"))
+$joinPassword = (Get-SECSecretValue -SecretId $joinSecretArn -Region $region).SecretString
+if ([string]::IsNullOrWhiteSpace($joinPassword)) {
+    throw "The domain join secret is empty."
+}
+
+$interfaceIndex = (Get-NetAdapter | Where-Object Status -eq "Up" | Select-Object -First 1).ifIndex
+Set-DnsClientServerAddress -InterfaceIndex $interfaceIndex -ServerAddresses @($primaryIp, $secondaryIp)
+$deadline = (Get-Date).AddHours(2)
+$directoryReady = $false
+while ((Get-Date) -lt $deadline) {
+    try {
+        Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$domainName" -Type SRV -Server $primaryIp -ErrorAction Stop | Out-Null
+        Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$domainName" -Type SRV -Server $secondaryIp -ErrorAction Stop | Out-Null
+        $ouEntry = New-Object System.DirectoryServices.DirectoryEntry
+        $ouEntry.Path = "LDAP://$primaryIp/OU=${member_ou_name},${domain_dn}"
+        $ouEntry.Username = "$netbiosName\svc-domain-join"
+        $ouEntry.Password = $joinPassword
+        $null = $ouEntry.NativeObject
+        $ouEntry.Dispose()
+        $directoryReady = $true
+        break
+    } catch {
+        if ($ouEntry) {
+            $ouEntry.Dispose()
+        }
+        Start-Sleep -Seconds 30
+    }
+}
+if (-not $directoryReady) {
+    throw "The domain controllers did not become ready before the domain-join timeout."
+}
+
+$credential = New-Object System.Management.Automation.PSCredential(
+    "$netbiosName\svc-domain-join",
+    (ConvertTo-SecureString $joinPassword -AsPlainText -Force)
+)
+Add-Computer -DomainName $domainName -Server $primaryIp -Credential $credential -OUPath "OU=${member_ou_name},${domain_dn}" -Force
+$joinPassword = $null
+$credential = $null
+Stop-Transcript
+Restart-Computer -Force
+</powershell>

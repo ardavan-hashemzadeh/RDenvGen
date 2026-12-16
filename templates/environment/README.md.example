@@ -1,0 +1,32 @@
+# <environment-name>
+
+Short description of what this OpenTofu root provisions.
+
+## Operational design
+
+- Summarize the resources created, network exposure, and administrative access.
+- Document dependencies on other systems and any bootstrap/initialization steps.
+- Note recurring costs and recovery requirements.
+
+## Deployment inputs
+
+All inputs are supplied by `ci.env.json` in this directory:
+
+| Terraform variable | Source |
+| --- | --- |
+| `aws_region` | `backend.region` / repository config |
+| ... | ... |
+
+Secret values are never stored here. Pass only Secrets Manager ARNs or references; credentials are read at runtime by instance roles.
+
+## Verify
+
+Describe the post-apply verification steps that are specific to this environment.
+
+## Teardown
+
+Teardown is the manual, review-gated `decommission.yml` workflow: typed
+confirmation, a posted `tofu plan -destroy` artifact, and GitHub-environment
+approval before the destroy applies. `prevent_destroy` guards (e.g. the
+backup-vault `allow_backup_vault_destroy` switch) must be removed in a
+reviewed change before the destroy plan can succeed.

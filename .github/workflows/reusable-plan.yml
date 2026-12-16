@@ -1,0 +1,121 @@
+name: Plan an environment (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment_root:
+        type: string
+        required: true
+      report_target:
+        type: string
+        required: false
+        default: pull_request
+        description: >-
+          Where the plan result is reported. 'pull_request' comments the plan on
+          the PR (requires pull-requests: write). 'issue' maintains an open
+          per-environment drift issue (requires issues: write).
+
+concurrency:
+  group: tofu-${{ inputs.environment_root }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.environment_root }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run OpenTofu plan
+        id: tofu
+        uses: ./.github/actions/terraform-run
+        env:
+          # Repository-variable fallbacks for the backend (github supplies
+          # vars.* only where mapped into step env; see terraform-run).
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TOFU_STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        with:
+          environment_root: ${{ inputs.environment_root }}
+          apply: false
+
+      - name: Report plan
+        if: ${{ steps.tofu.outputs.changed == 'true' }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            const root = '${{ inputs.environment_root }}';
+            const mode = '${{ inputs.report_target }}';
+            const planText = fs.readFileSync(process.env.PLAN_TEXT_FILE, 'utf8');
+            const marker = `<!-- tofu-plan:${root} -->`;
+            const header = mode === 'issue'
+              ? `## Drift report: \`${root}\``
+              : `## OpenTofu plan: \`${root}\``;
+            const snippet = planText.length > 60000
+              ? planText.slice(0, 60000) + '\n…truncated…'
+              : planText;
+            const bodyText = `${marker}\n${header}\n\n\`\`\`\n${snippet}\n\`\`\``;
+
+            if (mode === 'issue') {
+              const repo = { owner: context.repo.owner, repo: context.repo.repo };
+              const title = `Infrastructure drift: ${root}`;
+              const { data: issues } = await github.rest.issues.listForRepo({ ...repo, state: 'open', per_page: 100 });
+              const existing = issues.find(i => i.title === title);
+              const payload = { ...repo, body: bodyText };
+              if (existing) {
+                await github.rest.issues.update({ ...repo, issue_number: existing.number, body: bodyText });
+              } else {
+                await github.rest.issues.create({ ...repo, title, body: bodyText });
+              }
+            } else {
+              const issue = context.issue;
+              const { data: comments } = await github.rest.issues.listComments({ ...issue, per_page: 100 });
+              const prior = comments.find(c => c.body && c.body.includes(marker));
+              const payload = { ...issue, body: bodyText };
+              if (prior) {
+                await github.rest.issues.updateComment({ ...issue, comment_id: prior.id, body: payload.body });
+              } else {
+                await github.rest.issues.createComment({ ...issue, body: payload.body });
+              }
+            }
+        env:
+          PLAN_TEXT_FILE: ${{ steps.tofu.outputs.plan_text_file }}
+
+      - name: Reconcile drift issue
+        # M1: a clean plan closes the open drift issue instead of letting it
+        # linger. Only runs when (a) the plan succeeded AND reported no changes
+        # (a failed plan keeps the issue open so the drift is not lost), (b) in
+        # issue-reporting (drift) mode, and (c) the plan ran on the default
+        # branch. Guard (c) matters because drift.yml can be dispatched from
+        # any ref: a clean plan from a stale/feature branch must NOT close a
+        # drift issue that reflects the state of main.
+        if: ${{ inputs.report_target == 'issue' && steps.tofu.conclusion == 'success' && steps.tofu.outputs.changed != 'true' && github.ref == 'refs/heads/main' }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const root = '${{ inputs.environment_root }}';
+            const repo = { owner: context.repo.owner, repo: context.repo.repo };
+            const title = `Infrastructure drift: ${root}`;
+            const { data: issues } = await github.rest.issues.listForRepo({ ...repo, state: 'open', per_page: 100 });
+            const existing = issues.find(i => i.title === title);
+            if (!existing) return; // no open drift issue to close
+            await github.rest.issues.createComment({
+              ...repo,
+              issue_number: existing.number,
+              body: `Plan is clean for \`${root}\` — drift resolved. Closing automatically.`
+            });
+            await github.rest.issues.update({
+              ...repo,
+              issue_number: existing.number,
+              state: 'closed',
+              state_reason: 'completed'
+            });

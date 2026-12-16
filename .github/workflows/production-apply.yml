@@ -1,0 +1,72 @@
+name: Apply managed environments
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - environments/**
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Discover environments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      environments: ${{ steps.list.outputs.environments }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: List managed environment roots
+        id: list
+        uses: ./.github/actions/list-environments
+
+  validate:
+    name: Validate OpenTofu
+    needs: discover
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.environments != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.discover.outputs.environments) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: 1.10.0
+          tofu_wrapper: false
+
+      - name: Check formatting
+        run: tofu fmt -check -recursive
+
+      - name: Initialize without remote state
+        run: tofu -chdir=environments/${{ matrix.root }} init -backend=false -input=false
+
+      - name: Validate configuration
+        run: tofu -chdir=environments/${{ matrix.root }} validate
+
+  apply:
+    name: Apply managed environment
+    needs:
+      - discover
+      - validate
+    if: needs.discover.result == 'success' && needs.validate.result == 'success' && needs.discover.outputs.environments != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.discover.outputs.environments) }}
+    uses: ./.github/workflows/reusable-apply.yml
+    with:
+      environment_root: ${{ matrix.root }}
+    permissions:
+      contents: read
+      id-token: write

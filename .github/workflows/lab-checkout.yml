@@ -1,0 +1,232 @@
+﻿name: Lab checkout (broker)
+
+# GitHub-native front door for the lab identity checkout broker. The triggering
+# user's GitHub identity is the corporate identity; authorization checks the
+# environment's allowlist (repository variable LAB_BROKER_ALLOWLIST â€” a JSON map
+# keyed by environment directory name), allocation
+# claims a slot in the lab account registry, and the requester is handed
+# one-time retrieval of the bootstrap-minted pool credential at
+# lab/<env>/checkout/<account> (the broker never re-mints or overwrites it).
+# The checkout is appended to the audit log.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment root to check into (e.g. windows-ad).
+        required: true
+        type: string
+      requester:
+        description: >-
+          Corporate identity to attribute (verify it matches your GitHub login).
+        required: true
+        type: string
+      action:
+        description: >-
+          checkout claims a lab account with a lease. release surrenders your
+          current lease early. status prints the registry for this environment.
+        required: true
+        type: choice
+        default: checkout
+        options:
+          - checkout
+          - release
+          - status
+      lease_minutes:
+        description: Lease length in minutes (default 480).
+        required: false
+        type: number
+        default: 480
+        minimum: 1
+        maximum: 1440
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: lab-broker-${{ github.event.inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  broker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate broker provisioning
+        id: provision
+        shell: bash
+        env:
+          BROKER_ROLE: ${{ vars.LAB_BROKER_ROLE_ARN }}
+          REGISTRY_BUCKET: ${{ vars.LAB_REGISTRY_BUCKET }}
+          AWS_REGION_VAR: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          # Refuse unprovisioned repository variables (mirrors terraform-run's
+          # placeholder guard) so a template repo fails closed instead of
+          # attempting a real AWS assume with a placeholder ARN.
+          for v in "$BROKER_ROLE" "$REGISTRY_BUCKET" "$AWS_REGION_VAR"; do
+            if [[ -z "$v" || "$v" == *"<"*">"* ]]; then
+              echo "::error::Repository variables LAB_BROKER_ROLE_ARN / LAB_REGISTRY_BUCKET / AWS_REGION are not provisioned. Set real values before checkout." >&2
+              exit 1
+            fi
+          done
+
+      - name: Configure AWS credentials (broker role)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.LAB_BROKER_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Validate inputs and environment allowlist
+        id: authz
+        shell: bash
+        env:
+          ENV: ${{ github.event.inputs.environment }}
+          REQUESTER: ${{ github.event.inputs.requester }}
+          ACTOR: ${{ github.actor }}
+          # Per-environment allowlists are held in ONE repository variable as a
+          # JSON map keyed by environment directory name, e.g.
+          #   {"windows-ad": "alice,bob", "canary-1": "*"}
+          # GitHub's `vars` context is not injectable with a runtime-computed
+          # name, so a single map is the manifest-friendly design (add an
+          # environment by adding a map key â€” no workflow edit).
+          ALLOWLIST_JSON: ${{ vars.LAB_BROKER_ALLOWLIST }}
+        run: |
+          set -euo pipefail
+          deny() {
+            echo "denied_reason=$1" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+          env="$ENV"
+          if [[ ! "$env" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::Invalid environment '$env'." >&2
+            deny "invalid_environment"
+          fi
+          # The environment must be a managed environment with a manifest.
+          [[ -f "environments/$env/ci.env.json" ]] || { echo "::error::Not a managed environment: $env (no ci.env.json)." >&2; deny "unmanaged_environment"; }
+          # Attributable identity and environment are known now: emit them so
+          # the always() audit step can record even a denied attempt.
+          echo "environment=$env" >> "$GITHUB_OUTPUT"
+          echo "requester=$REQUESTER" >> "$GITHUB_OUTPUT"
+          # Requester must match the triggering actor (defense against impostor attribution).
+          if [[ "$REQUESTER" != "$ACTOR" ]]; then
+            echo "::error::Requester '$REQUESTER' must equal the triggering user '$ACTOR'." >&2
+            deny "requester_actor_mismatch"
+          fi
+          # Allowlist is fail-closed: the environment MUST have a key in the
+          # LAB_BROKER_ALLOWLIST map. A missing key or empty value denies; an
+          # explicit "*" opens the environment to everyone. (G5/M3: the map
+          # also avoids the hyphenated-name pitfall â€” keys are plain directory
+          # names such as "windows-ad".)
+          map="${ALLOWLIST_JSON:-}"
+          # The lookup is fail-closed: on malformed JSON the python exits
+          # non-zero and the step fails (loudly) before any allocation. The
+          # environment/requester outputs above are already emitted, so the
+          # always() audit step still records the attempt.
+          allow="$(python3 -c 'import json,sys; m=json.loads(sys.argv[1] or "{}"); print(m.get(sys.argv[2], ""))' "$map" "$env")"
+          if [[ -z "$allow" ]]; then
+            echo "::error::No allowlist entry for $env. Add a key \"$env\" to the LAB_BROKER_ALLOWLIST repository variable (e.g. 'alice,bob' or '*' for everyone)." >&2
+            deny "no_allowlist_entry"
+          fi
+          if [[ "$allow" == "*" ]]; then
+            : # explicit open gate â€” everyone may check out
+          elif [[ "$allow" == *,* ]]; then
+            case ",$allow," in
+              *",$REQUESTER,"*) ;;
+              *) echo "::error::$REQUESTER is not on the allowlist for $env (LAB_BROKER_ALLOWLIST[\"$env\"])." >&2; deny "not_on_allowlist" ;;
+            esac
+          elif [[ "$allow" != "$REQUESTER" ]]; then
+            echo "::error::$REQUESTER is not on the allowlist for $env (LAB_BROKER_ALLOWLIST[\"$env\"])." >&2
+            deny "not_on_allowlist"
+          fi
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Allocate lab account (or release / status)
+        if: ${{ steps.authz.outputs.allowed == 'true' }}
+        id: registry
+        uses: ./.github/actions/lab-registry
+        with:
+          environment: ${{ steps.authz.outputs.environment }}
+          # Front-door verbs -> registry commands (explicit mapping so the
+          # names never drift; accidental gaps are not allowed).
+          command: ${{ github.event.inputs.action == 'checkout' && 'allocate' || (github.event.inputs.action == 'release' && 'free' || 'status') }}
+          registry_bucket: ${{ vars.LAB_REGISTRY_BUCKET }}
+          requester: ${{ steps.authz.outputs.requester }}
+          corporate_ref: ${{ format('{0}/{1}', github.repository, github.actor) }}
+          lease_minutes: ${{ github.event.inputs.lease_minutes || '480' }}
+
+      - name: Bind lease to pool credential (no re-mint)
+        if: ${{ steps.registry.outputs.allocated == 'true' && steps.authz.outputs.allowed == 'true' }}
+        id: mint
+        shell: bash
+        env:
+          ACCOUNT: ${{ fromJson(steps.registry.outputs.result_json).account }}
+          CRED_KEY: ${{ fromJson(steps.registry.outputs.result_json).credential_key }}
+          LEASE_END: ${{ fromJson(steps.registry.outputs.result_json).lease_end }}
+          REQUESTER: ${{ steps.authz.outputs.requester }}
+        run: |
+          set -euo pipefail
+          # The bootstrap minted this account's password into Secrets Manager at
+          # lab/<env>/checkout/<account>. The broker does NOT re-mint a password
+          # (that would desynchronize from AD). It tags the existing pool
+          # credential with lease metadata so the lease is attributable and
+          # expires on schedule, then fetches the value for one-time delivery
+          # in the run summary (the requester's identity is a GitHub identity;
+          # it has no AWS role to read the secret itself).
+          echo "Binding lease on pool credential $CRED_KEY for $ACCOUNT"
+          aws secretsmanager tag-resource \
+            --secret-id "$CRED_KEY" \
+            --tags Key=rd-lease-status,Value=checked_out \
+                   Key=rd-lease-requester,Value="$REQUESTER" \
+                   Key=rd-lease-end,Value="$LEASE_END" \
+            > /dev/null
+          value="$(aws secretsmanager get-secret-value --secret-id "$CRED_KEY" --query SecretString --output text)"
+          echo "::add-mask::$value"
+          echo "credential_key=$CRED_KEY" >> "$GITHUB_OUTPUT"
+          echo "account=$ACCOUNT" >> "$GITHUB_OUTPUT"
+          echo "lease_end=$LEASE_END" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Lab identity checked out"
+            echo ""
+            echo "- Account: \`$ACCOUNT\`"
+            echo "- Secret key: \`$CRED_KEY\`"
+            echo "- Expires: \`$(date -d @${LEASE_END} -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo $LEASE_END)\`"
+            echo ""
+            echo "Your one-time lab credential (bootstrap-minted, not regenerated):"
+            echo ""
+            echo '```'
+            echo "$value"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          value=""
+          unset value
+
+      - name: Append audit line
+        # Runs on success AND on authorized/denied attempts. When broker
+        # provisioning itself failed (placeholders/unset vars) there are no
+        # credentials or bucket to write to, so the audit row cannot exist;
+        # skip cleanly instead of masking the provisioning failure.
+        if: ${{ always() && steps.provision.conclusion == 'success' }}
+        shell: bash
+        env:
+          ENV: ${{ steps.authz.outputs.environment }}
+          REQUESTER: ${{ steps.authz.outputs.requester }}
+          ACTOR: ${{ github.actor }}
+          ACTION: ${{ github.event.inputs.action }}
+          DENIED: ${{ steps.authz.outputs.denied_reason }}
+          RESULT: ${{ steps.registry.outputs.result_json }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          result="${RESULT:-{}}"
+          denied="${DENIED:-}"
+          if [[ -n "$denied" ]]; then
+            result="{\"denied\":\"$denied\"}"
+          fi
+          line="{\"ts\":\"$ts\",\"run_id\":\"$RUN_ID\",\"environment\":\"$ENV\",\"requester\":\"$REQUESTER\",\"action\":\"$ACTION\",\"result\":$result}"
+          echo "$line" | aws s3 cp - "s3://${{ vars.LAB_REGISTRY_BUCKET }}/lab-audit/$ENV/$RUN_ID.json"

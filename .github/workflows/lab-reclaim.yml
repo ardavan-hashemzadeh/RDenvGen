@@ -1,0 +1,154 @@
+name: Lab reclaim (broker sweep)
+
+# Scheduled + manual broker sweep. Finds expired lab-account leases in the
+# registry, frees the pool slots so the accounts can be checked out again, and
+# appends a reclaim audit line. Declared boundary: the broker never rotates or
+# deletes the bootstrap-minted pool credential; AD-side password rotation for a
+# reclaimed account is the operator / rotation-lambda's responsibility
+# (environment teardown is the ultimate rotation). A rotation_gap=pending marker
+# on each reclaimed slot makes this explicit and auditable.
+
+on:
+  schedule:
+    # Every 30 minutes.
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment root to sweep (blank = all managed environments).
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  discover:
+    name: Discover managed environments
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      environments: ${{ steps.restrict.outputs.environments }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: List managed environment roots
+        id: list
+        uses: ./.github/actions/list-environments
+
+      - name: Restrict to a single environment when requested
+        id: restrict
+        shell: bash
+        run: |
+          set -euo pipefail
+          want="${{ github.event.inputs.environment }}"
+          if [[ -n "$want" ]]; then
+            [[ -f "environments/$want/ci.env.json" ]] || { echo "::error::$want is not a managed environment." >&2; exit 1; }
+            echo "environments=[\"$want\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "environments=${{ steps.list.outputs.environments }}" >> "$GITHUB_OUTPUT"
+          fi
+
+  sweep:
+    name: Sweep expired lab leases
+    needs: discover
+    if: always() && needs.discover.result == 'success' && needs.discover.outputs.environments != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        root: ${{ fromJson(needs.discover.outputs.environments) }}
+    concurrency:
+      group: lab-broker-${{ matrix.root }}
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate broker provisioning
+        id: provision
+        shell: bash
+        env:
+          BROKER_ROLE: ${{ vars.LAB_BROKER_ROLE_ARN }}
+          REGISTRY_BUCKET: ${{ vars.LAB_REGISTRY_BUCKET }}
+          AWS_REGION_VAR: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+          # Refuse unprovisioned repository variables (mirrors lab-checkout's
+          # placeholder guard) so a template repo fails closed instead of
+          # attempting a real AWS assume with a placeholder ARN or writing
+          # audit rows to a placeholder bucket.
+          for v in "$BROKER_ROLE" "$REGISTRY_BUCKET" "$AWS_REGION_VAR"; do
+            if [[ -z "$v" || "$v" == *"<"*">"* ]]; then
+              echo "::error::Repository variables LAB_BROKER_ROLE_ARN / LAB_REGISTRY_BUCKET / AWS_REGION are not provisioned. Set real values before the reclaim sweep." >&2
+              exit 1
+            fi
+          done
+
+      - name: Configure AWS credentials (broker role)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: ${{ vars.LAB_BROKER_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Expire leases past their grace period
+        id: expire
+        uses: ./.github/actions/lab-registry
+        with:
+          environment: ${{ matrix.root }}
+          command: expire
+          registry_bucket: ${{ vars.LAB_REGISTRY_BUCKET }}
+          grace_minutes: '60'
+
+      - name: Reclaim expired leases (rotate + free)
+        # Runs after a successful expire even if the registry changed (the
+        # reclaim step is idempotent), but not when broker provisioning failed
+        # — a misconfigured repo stops at the guard instead of attempting AWS.
+        if: ${{ always() && steps.provision.conclusion == 'success' }}
+        id: reclaim
+        uses: ./.github/actions/lab-registry
+        with:
+          environment: ${{ matrix.root }}
+          command: reclaim
+          registry_bucket: ${{ vars.LAB_REGISTRY_BUCKET }}
+
+      - name: Sweep summary
+        # M2: the schedule proves it ran even when nothing was reclaimed, and
+        # surfaces the reclaim result (including rotation_gap=pending markers)
+        # into the run summary instead of a silent green run. Runs on success
+        # and on expire/reclaim failure, but not when broker provisioning
+        # itself failed (nothing happened to summarize).
+        if: ${{ always() && steps.provision.conclusion == 'success' }}
+        shell: bash
+        env:
+          ROOT: ${{ matrix.root }}
+          EXPIRE_RESULT: ${{ steps.expire.outputs.result_json }}
+          RECLAIM_RESULT: ${{ steps.reclaim.outputs.result_json }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          echo "## Lab lease sweep: \`$ROOT\` (run $RUN_ID)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Expired this run: \`${EXPIRE_RESULT:-none}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Reclaimed this run: \`${RECLAIM_RESULT:-none}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Sweep completed at \`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Append reclaim audit line
+        # Gated on provisioning success so a misconfigured repo fails on the
+        # guard rather than writing audit rows to a placeholder bucket with
+        # no credentials.
+        if: ${{ always() && steps.provision.conclusion == 'success' }}
+        shell: bash
+        env:
+          ENV: ${{ matrix.root }}
+          RECLAIM_RESULT: ${{ steps.reclaim.outputs.result_json }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          result="${RECLAIM_RESULT:-{}}"
+          line="{\"ts\":\"$ts\",\"run_id\":\"$RUN_ID\",\"environment\":\"$ENV\",\"action\":\"reclaim\",\"result\":$result}"
+          echo "$line" | aws s3 cp - "s3://${{ vars.LAB_REGISTRY_BUCKET }}/lab-audit/$ENV/reclaim-$RUN_ID.json"

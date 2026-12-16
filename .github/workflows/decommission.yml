@@ -1,0 +1,175 @@
+name: Decommission an environment (manual, review-gated)
+
+# Explicit, review-gated teardown path (the only destroy path in the
+# platform). It is intentionally manual: `workflow_dispatch` requires the
+# operator to type the environment root name, the plan is produced with
+# `-destroy` and uploaded as an artifact, and only the apply job — gated on
+# the GitHub environment (default `production`, same as production-apply) —
+# runs the destroy after reviewers approve the exact teardown plan.
+#
+# Guardrails that remain in place:
+#   * `prevent_destroy` on the VPC, domain controllers, and backup vault is
+#     NOT removed by this workflow. If any of those resources are still in the
+#     configuration, the destroy *plan* fails at plan time (OpenTofu refuses
+#     to plan the destruction of a prevent_destroy resource), so the operator
+#     must first merge a reviewed change that removes the guard (see
+#     environments/windows-ad/operations.tf `allow_backup_vault_destroy` for
+#     the vault). The workflow surfaces that dependency in its warnings and
+#     post-teardown summary.
+#   * No automatic destroy on schedule or on branch push — ever.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment_root:
+        description: >-
+          Environment root directory to decommission (e.g. windows-ad). Must
+          still exist in the repo; this is a managed-environment guard so a
+          typo cannot silently destroy the wrong state.
+        required: true
+        type: string
+      confirm:
+        description: >-
+          Type the environment root name again to confirm you want to destroy
+          all of its AWS resources.
+        required: true
+        type: string
+      github_environment:
+        description: >-
+          GitHub environment gating the destroy apply (default production).
+          The apply role's OIDC trust must include
+          repo:owner/repo:environment:<this name>.
+        required: false
+        type: string
+        default: production
+
+permissions:
+  contents: read
+  id-token: write
+
+# Serialize with the environment's plan/apply runs (tofu-<env>) so a destroy
+# can never race a concurrent apply against the same S3 state. The decommission
+# workflow plan job also uses the plan role ref-<main> subject and the apply job
+# uses the environment gate, exactly like a normal apply.
+concurrency:
+  group: tofu-${{ inputs.environment_root }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan decommission of ${{ inputs.environment_root }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="${{ inputs.environment_root }}"
+          if [[ ! "$root" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::Invalid environment_root '$root'." >&2
+            exit 1
+          fi
+          [[ -f "environments/$root/ci.env.json" ]] || {
+            echo "::error::Not a managed environment or manifest missing: environments/$root/ci.env.json." >&2
+            echo "::error::Decommission only targets environments still tracked in the repo." >&2
+            exit 1
+          }
+          if [[ "$root" != "${{ inputs.confirm }}" ]]; then
+            echo "::error::Confirmation mismatch: typed '${{ inputs.confirm }}' but environment_root is '$root'." >&2
+            exit 1
+          fi
+
+      - name: Warn about deletion safeguards
+        shell: bash
+        run: |
+          echo "::warning::Decommission will run 'tofu plan -destroy' against environments/${{ inputs.environment_root }}."
+          echo "::warning::prevent_destroy is NOT removed here. The destroy plan itself fails at plan time if the VPC, domain controllers, or the backup vault still have the lifecycle guard, so this workflow will not even reach the apply gate until a reviewed change removes those guards (e.g. allow_backup_vault_destroy=true for the vault)."
+          echo "::warning::The environment directory must be removed from the repository AFTER the destroy succeeds; leaving it would re-provide resources on the next apply."
+
+      - name: Plan destroy
+        id: plan
+        uses: ./.github/actions/terraform-run
+        env:
+          # Repository-variable fallbacks for the backend (github supplies
+          # vars.* only where mapped into step env; see terraform-run).
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TOFU_STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        with:
+          environment_root: ${{ inputs.environment_root }}
+          apply: false
+          plan_flags: -destroy
+
+      - name: Upload destroy plan artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tofu-destroy-plan-${{ inputs.environment_root }}
+          path: environments/${{ inputs.environment_root }}/tfplan
+          if-no-files-found: error
+          retention-days: 7
+
+  apply:
+    name: Apply decommission of ${{ inputs.environment_root }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: ${{ inputs.github_environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download destroy plan artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tofu-destroy-plan-${{ inputs.environment_root }}
+          path: .tofu-destroy-plans
+
+      - name: Install OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_version: 1.10.0
+          tofu_wrapper: false
+
+      - name: Show destroy plan for review
+        # `tofu show` on a plan file needs provider plugin schemas, which only
+        # exist after init. `init -backend=false` installs providers from the
+        # committed lock file without touching state; the plan carries its own
+        # backend snapshot, so show works without live state.
+        shell: bash
+        env:
+          ROOT: ${{ inputs.environment_root }}
+        run: |
+          set -euo pipefail
+          tofu -chdir="environments/$ROOT" init -backend=false -input=false
+          tofu -chdir="environments/$ROOT" show -no-color "${{ github.workspace }}/.tofu-destroy-plans/tfplan"
+
+      - name: Apply destroy plan
+        uses: ./.github/actions/terraform-run
+        env:
+          # Repository-variable fallbacks for the backend (github supplies
+          # vars.* only where mapped into step env; see terraform-run).
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          TOFU_STATE_BUCKET: ${{ vars.TOFU_STATE_BUCKET }}
+        with:
+          environment_root: ${{ inputs.environment_root }}
+          apply: true
+          plan_file: ${{ github.workspace }}/.tofu-destroy-plans/tfplan
+
+      - name: Post-teardown instructions
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          echo "## Post-teardown steps for ${{ inputs.environment_root }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- The destroy apply is an AWS-side operation. If it succeeded, remove \`environments/${{ inputs.environment_root }}/\` from the repository in a reviewed change (it will no longer be discovered by \`list-environments\`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "- The S3 state object and any retained AWS Backup recovery points survive a successful destroy; discard or archive them deliberately per your retention policy." >> "$GITHUB_STEP_SUMMARY"
+          echo "- If \`prevent_destroy\` blocked the **plan**, the destroy never reached the approval gate: merge a reviewed change that removes the guard first (e.g. set \`allow_backup_vault_destroy\` for the vault), then re-run this workflow." >> "$GITHUB_STEP_SUMMARY"

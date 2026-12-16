@@ -1,0 +1,19 @@
+# Promo-site content. The promotional home page reads the snippets below so
+# the marketing voice stays in one reviewable place.
+hero:
+  eyebrow: RDenvGen &middot; the environment platform
+  headline_prefix: Give every team the power to
+  headline_highlight: provision, run, and retire environments on their own.
+  lede: >-
+    A platform that puts the keys in your teams' hands. Define an environment
+    once in a small manifest, and the same pipeline plans, reviews, applies,
+    and watches over every one — then tears it down when it's served its
+    purpose. Built on OpenTofu and GitHub Actions, so it's open, standard, and
+    never locks you in. Because labs are risky, each environment gets its own
+    isolated identities — never your corporate ones.
+  badges:
+    - OpenTofu — open source, standard HCL
+    - GitHub Actions — your existing CI
+    - Self-service by design
+    - No vendor lock-in
+    - Lab identities isolated from corporate
