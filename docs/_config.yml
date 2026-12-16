@@ -19,7 +19,5 @@ baseurl: ""
 #     documentation, each given an explicit /docs/<name>/ permalink in its front
 #     matter so the docs read as their own sub-site, separate from marketing.
 
-# GitHub repository these docs link back to (M4). Set to "owner/repo" once the
-# template is instantiated so every docs link resolves instead of pointing at
-# the OWNER/REPO placeholder.
-repository: OWNER/REPO
+# GitHub repository these docs link back to (M4).
+repository: ardavan-hashemzadeh/RDenvGen
