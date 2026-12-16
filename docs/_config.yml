@@ -8,10 +8,11 @@ description: >-
   'Dev-Gen') — environment platform empowering teams to provision, run, and
   retire environments on OpenTofu and GitHub Actions.
 
-# Collect link rel=canonical and site base URL (empty = Pages project site root;
-# the github-pages gem injects the project baseurl during CI builds).
+# Collect link rel=canonical and site base URL (project site: the /<repo> path
+# prefix for all relative_url links; the Actions workflow does NOT inject this,
+# so it must be set explicitly).
 url: ""
-baseurl: ""
+baseurl: /RDenvGen
 
 # The published Pages site serves two audiences from one repo:
 #   * index.md (this folder)          -> marketing landing page at the site root.
